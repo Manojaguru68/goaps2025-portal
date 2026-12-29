@@ -41,19 +41,23 @@ function dirIsWritable(dir) {
 
 // Vercel serves the bundle read-only. Keep writes in /tmp and copy the seed files there.
 let DATA_DIR = BUNDLED_DATA;
-if (!dirIsWritable(path.join(BUNDLED_DATA, "uploads"))) {
-  DATA_DIR = "/tmp/goaps-data";
-  fs.mkdirSync(path.join(DATA_DIR, "uploads"), { recursive: true });
-  fs.mkdirSync(path.join(DATA_DIR, "media"), { recursive: true });
-  const bundledMedia = path.join(BUNDLED_DATA, "media");
-  if (fs.existsSync(bundledMedia)) {
-    fs.cpSync(bundledMedia, path.join(DATA_DIR, "media"), { recursive: true });
+try {
+  if (!dirIsWritable(path.join(BUNDLED_DATA, "uploads"))) {
+    DATA_DIR = "/tmp/goaps-data";
+    fs.mkdirSync(path.join(DATA_DIR, "uploads"), { recursive: true });
+    fs.mkdirSync(path.join(DATA_DIR, "media"), { recursive: true });
+    const bundledMedia = path.join(BUNDLED_DATA, "media");
+    if (fs.existsSync(bundledMedia)) {
+      fs.cpSync(bundledMedia, path.join(DATA_DIR, "media"), { recursive: true });
+    }
+    const bundledDb = path.join(BUNDLED_DATA, "db.json");
+    const tmpDb = path.join(DATA_DIR, "db.json");
+    if (fs.existsSync(bundledDb) && !fs.existsSync(tmpDb)) {
+      fs.copyFileSync(bundledDb, tmpDb);
+    }
   }
-  const bundledDb = path.join(BUNDLED_DATA, "db.json");
-  const tmpDb = path.join(DATA_DIR, "db.json");
-  if (fs.existsSync(bundledDb) && !fs.existsSync(tmpDb)) {
-    fs.copyFileSync(bundledDb, tmpDb);
-  }
+} catch (_) {
+  DATA_DIR = BUNDLED_DATA;
 }
 
 const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
@@ -287,6 +291,35 @@ function parseMultipart(req, buffer) {
   return parts;
 }
 
+const COOKIE_SECRET = process.env.GOAPS_SECRET || "goaps-demo-cookie-key";
+
+function signCookie(value) {
+  const mac = crypto.createHmac("sha256", COOKIE_SECRET).update(String(value)).digest("hex");
+  return `${encodeURIComponent(String(value))}.${mac}`;
+}
+
+function unsignCookie(token) {
+  if (!token || !token.includes(".")) return null;
+  const dot = token.lastIndexOf(".");
+  const value = token.slice(0, dot);
+  const mac = token.slice(dot + 1);
+  const expected = crypto.createHmac("sha256", COOKIE_SECRET).update(decodeURIComponent(value)).digest("hex");
+  const a = Buffer.from(mac);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch (_) {
+    return null;
+  }
+}
+
+function cookieHeader(name, value, maxAge) {
+  const parts = [`${name}=${value}`, "Path=/", "HttpOnly", "SameSite=Lax"];
+  if (maxAge !== undefined) parts.push(`Max-Age=${maxAge}`);
+  return parts.join("; ");
+}
+
 function findUser(identifier) {
   if (!identifier) return null;
   const key = String(identifier).trim();
@@ -303,9 +336,11 @@ function findUser(identifier) {
 function getSessionUser(req) {
   const cookies = parseCookies(req);
   const sid = cookies.GOAPS_SESSION;
-  if (!sid || !db.sessions[sid]) return null;
-  const appId = db.sessions[sid];
-  return db.users[appId] || null;
+  if (sid && db.sessions[sid]) {
+    return db.users[db.sessions[sid]] || null;
+  }
+  const appId = unsignCookie(cookies.GOAPS_UID || "");
+  return (appId && db.users[appId]) || null;
 }
 
 function getCtoken(req) {
@@ -321,6 +356,9 @@ function checkCaptcha(req, submittedCaptcha) {
   if (ctoken && captchaStore.has(ctoken)) {
     return captchaStore.get(ctoken).answer === val;
   }
+  const cookies = parseCookies(req);
+  const signed = unsignCookie(cookies["C-proof"] || "");
+  if (signed !== null && signed === val) return true;
   if (lastCaptcha && lastCaptcha.answer === val) return true;
   return false;
 }
@@ -776,11 +814,12 @@ async function handleAPI(req, res, pathname, query) {
       "Content-Type": "image/png",
       "Cache-Control": "no-store, no-cache, must-revalidate",
     };
-    if (!ctoken) {
-      ctoken = crypto.randomBytes(16).toString("hex");
-      headers["Set-Cookie"] = `C-token=${encodeURIComponent(ctoken)}; Path=/; SameSite=Lax`;
-    }
     const { expr, answer } = generateCaptchaExpr();
+    if (!ctoken) ctoken = crypto.randomBytes(16).toString("hex");
+    headers["Set-Cookie"] = [
+      cookieHeader("C-token", encodeURIComponent(ctoken)),
+      cookieHeader("C-proof", signCookie(answer)),
+    ];
     const record = { expr, answer, createdAt: Date.now() };
     captchaStore.set(ctoken, record);
     lastCaptcha = record;
@@ -823,7 +862,10 @@ async function handleAPI(req, res, pathname, query) {
         error: { successAlert: "Login successful" },
       },
       {
-        "Set-Cookie": `GOAPS_SESSION=${sid}; Path=/; HttpOnly; SameSite=Lax`,
+        "Set-Cookie": [
+          cookieHeader("GOAPS_SESSION", sid),
+          cookieHeader("GOAPS_UID", signCookie(user.applicationId)),
+        ],
       }
     );
   }
@@ -971,7 +1013,10 @@ async function handleAPI(req, res, pathname, query) {
       res,
       200,
       { status: 3000, data: null, error: { successAlert: "Logged out successfully." } },
-      { "Set-Cookie": "GOAPS_SESSION=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" }
+      { "Set-Cookie": [
+        cookieHeader("GOAPS_SESSION", "", 0),
+        cookieHeader("GOAPS_UID", "", 0),
+      ] }
     );
   }
 
@@ -2012,9 +2057,8 @@ async function handleIncoming(req, res) {
   }
 }
 
-const server = http.createServer(handleIncoming);
-
 if (require.main === module) {
+  const server = http.createServer(handleIncoming);
   const PORT = Number(process.env.PORT || 3000);
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`GOAPS 2025 Clone running on http://localhost:${PORT}`);
