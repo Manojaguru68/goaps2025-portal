@@ -24,7 +24,7 @@ const {
   buildApplicationPayload,
 } = require("./lib/seed");
 
-const ROOT_DIR = __dirname;
+const ROOT_DIR = typeof __dirname === "string" ? __dirname : "/bundle";
 const BUNDLED_DATA = path.join(ROOT_DIR, "data");
 
 function dirIsWritable(dir) {
