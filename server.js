@@ -1305,7 +1305,7 @@ async function handleAPI(req, res, pathname, query) {
       : Number(user.statusId) === 34
       ? user.partialFee || 900
       : Number(user.statusId) === 50 && Number(user.appStage) === 32
-      ? 300
+      ? 500
       : computeApplicationFee(user, db.portalStage);
     const label = user.pendingAction
       ? user.pendingAction.label
@@ -1343,7 +1343,7 @@ async function handleAPI(req, res, pathname, query) {
           : "GATE 2025 Application Fee",
       feeAmount:
         Number(user.statusId) === 50 && Number(user.appStage) === 32
-          ? 300
+          ? 500
           : Number(user.statusId) === 34
           ? user.partialFee || 900
           : computeApplicationFee(user, db.portalStage),
@@ -1418,7 +1418,7 @@ async function handleAPI(req, res, pathname, query) {
     user.pendingAction = {
       type: "SCORE_CARD",
       label: "GATE 2025 Scorecard Fee",
-      feeAmount: 300,
+      feeAmount: 500,
     };
     saveDB();
     return ok(res, null, { successAlert: "Proceed to scorecard payment" }, "/payment");
