@@ -10,6 +10,7 @@ const {
   renderDemoPhotoPNG,
   renderDemoSignPNG,
   generatePDF,
+  jpegSize,
 } = require("./lib/pdf_png");
 
 const {
@@ -24,11 +25,82 @@ const {
 } = require("./lib/seed");
 
 const ROOT_DIR = __dirname;
-const DATA_DIR = path.join(ROOT_DIR, "data");
+const BUNDLED_DATA = path.join(ROOT_DIR, "data");
+
+function dirIsWritable(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, ".write-probe");
+    fs.writeFileSync(probe, "ok");
+    fs.unlinkSync(probe);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// Vercel serves the bundle read-only. Keep writes in /tmp and copy the seed files there.
+let DATA_DIR = BUNDLED_DATA;
+if (!dirIsWritable(path.join(BUNDLED_DATA, "uploads"))) {
+  DATA_DIR = "/tmp/goaps-data";
+  fs.mkdirSync(path.join(DATA_DIR, "uploads"), { recursive: true });
+  fs.mkdirSync(path.join(DATA_DIR, "media"), { recursive: true });
+  const bundledMedia = path.join(BUNDLED_DATA, "media");
+  if (fs.existsSync(bundledMedia)) {
+    fs.cpSync(bundledMedia, path.join(DATA_DIR, "media"), { recursive: true });
+  }
+  const bundledDb = path.join(BUNDLED_DATA, "db.json");
+  const tmpDb = path.join(DATA_DIR, "db.json");
+  if (fs.existsSync(bundledDb) && !fs.existsSync(tmpDb)) {
+    fs.copyFileSync(bundledDb, tmpDb);
+  }
+}
+
 const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
+const MEDIA_DIR = path.join(DATA_DIR, "media");
 const DB_FILE = path.join(DATA_DIR, "db.json");
 
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+function ensureCandidateMedia(database) {
+  const user = database.users && database.users.R154E46;
+  if (!user) return false;
+  if (!user.uploadedFiles) user.uploadedFiles = {};
+  const specs = [
+    ["photo", "photo.jpg", "image/jpeg", "photographUploaded"],
+    ["sign", "sign.jpg", "image/jpeg", "signatureUploaded"],
+  ];
+  let changed = false;
+  for (const [key, file, contentType, flag] of specs) {
+    const src = path.join(MEDIA_DIR, "R154E46", file);
+    if (!fs.existsSync(src)) continue;
+    const relPath = path.join("R154E46", file);
+    const dest = path.join(UPLOAD_DIR, relPath);
+    try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+    } catch (_) {
+      continue;
+    }
+    const srcStat = fs.statSync(src);
+    if (!fs.existsSync(dest) || fs.statSync(dest).size !== srcStat.size) {
+      try {
+        fs.copyFileSync(src, dest);
+      } catch (_) {
+        /* read-only deploy keeps the bundled upload */
+      }
+    }
+    const prev = user.uploadedFiles[key];
+    if (!prev || prev.relPath !== relPath.replace(/\\/g, "/") || prev.size !== srcStat.size) {
+      user.uploadedFiles[key] = {
+        relPath: relPath.split(path.sep).join("/"),
+        contentType,
+        size: srcStat.size,
+        uploadedAt: new Date().toISOString(),
+      };
+      user[flag] = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
 
 // ─── Persistent JSON DB ──────────────────────────────────────────────────────
 function loadDB() {
@@ -47,7 +119,11 @@ function loadDB() {
   const initial = createInitialDB();
   initial.sessions = {};
   initial.otps = {};
-  fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2));
+  try {
+    fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2));
+  } catch (_) {
+    /* read-only deploy keeps the in-memory database */
+  }
   return initial;
 }
 
@@ -56,9 +132,15 @@ const captchaStore = new Map(); // ctoken -> { expr, answer, createdAt }
 let lastCaptcha = null;
 
 function saveDB() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  } catch (_) {
+    // Deployed filesystem is read-only; keep this instance in memory.
+  }
 }
+
+if (ensureCandidateMedia(db)) saveDB();
 
 function addInboxMessage(to, subject, body, otp = null) {
   db.inbox.unshift({
@@ -291,7 +373,27 @@ function verifyOTPCode(appId, submittedOtp) {
   return Boolean(entry && (entry.email === code || entry.mobile === code || entry.reset === code));
 }
 
-// ─── Dynamic PDF Builders ────────────────────────────────────────────────────
+function placedUpload(user, key, x, top, dw) {
+  const rec = user.uploadedFiles && user.uploadedFiles[key];
+  if (!rec || !rec.relPath) return null;
+  const file = path.join(UPLOAD_DIR, rec.relPath);
+  if (!fs.existsSync(file)) return null;
+  const data = fs.readFileSync(file);
+  const size = jpegSize(data);
+  if (!size || size.components !== 3) return null;
+  const dh = Math.max(16, Math.round((dw * size.h) / size.w));
+  return { data, w: size.w, h: size.h, x, y: top - dh, dw, dh };
+}
+
+function candidateDocuments(user) {
+  const images = [];
+  const photo = placedUpload(user, "photo", 456, 726, 86);
+  if (photo) images.push(photo);
+  const sign = placedUpload(user, "sign", 430, (photo ? photo.y : 600) - 6, 112);
+  if (sign) images.push(sign);
+  return images;
+}
+
 function buildApplicationPDF(user) {
   const lines = [
     { heading: "Candidate & Application Summary" },
@@ -337,6 +439,7 @@ function buildApplicationPDF(user) {
     subtitle: "Organising Institute: Indian Institute of Technology Roorkee (GOAPS)",
     lines,
     footer: `GOAPS 2025 Demo Portal | Generated for ${user.applicationId}`,
+    images: candidateDocuments(user),
   });
 }
 
@@ -372,6 +475,7 @@ function buildAdmitCardPDF(user, regId) {
       "3. Digital Fingerprint: " + user.duphash,
     ],
     footer: `GATE 2025 Admit Card | ${card.registrationId}`,
+    images: candidateDocuments(user),
   });
 }
 
@@ -413,6 +517,7 @@ function buildScoreCardPDF(user, regId) {
       { label: "Digital Fingerprint", value: user.duphash },
     ],
     footer: `GATE 2025 Official Scorecard (Demo) | ${resObj.registrationId}`,
+    images: candidateDocuments(user),
   });
 }
 
@@ -646,6 +751,7 @@ async function handleAPI(req, res, pathname, query) {
     db = createInitialDB();
     db.sessions = {};
     db.otps = {};
+    ensureCandidateMedia(db);
     saveDB();
     return ok(res, { reset: true, portalStage: db.portalStage }, { successAlert: "Demo database reset to initial state" });
   }
@@ -1224,9 +1330,18 @@ async function handleAPI(req, res, pathname, query) {
       scribesign: "scribesign",
     };
     const rec = user.uploadedFiles[keyMap[type] || type];
-    if (rec && fs.existsSync(path.join(UPLOAD_DIR, rec.relPath))) {
-      const data = fs.readFileSync(path.join(UPLOAD_DIR, rec.relPath));
-      res.writeHead(200, { "Content-Type": rec.contentType || "image/png", "Cache-Control": "no-store" });
+    const candidates = rec
+      ? [
+          path.join(UPLOAD_DIR, rec.relPath),
+          path.join(MEDIA_DIR, rec.relPath),
+          path.join(BUNDLED_DATA, "media", rec.relPath),
+          path.join(BUNDLED_DATA, "uploads", rec.relPath),
+        ]
+      : [];
+    const found = candidates.find((file) => fs.existsSync(file));
+    if (found) {
+      const data = fs.readFileSync(found);
+      res.writeHead(200, { "Content-Type": rec.contentType || "image/jpeg", "Cache-Control": "no-store" });
       return res.end(data);
     }
     const png = type.includes("sign")
@@ -1250,6 +1365,18 @@ async function handleAPI(req, res, pathname, query) {
         ? `${user.applicationId}-${safeCode}-${namedSuffix}.pdf`
         : `${user.applicationId}_${safeType}.pdf`;
     const disposition = namedSuffix ? "attachment" : "inline";
+    if (safeType === "response") {
+      const responsePdf = path.join(ROOT_DIR, "docs", "CE25S87401406-response.pdf");
+      if (fs.existsSync(responsePdf)) {
+        const data = fs.readFileSync(responsePdf);
+        res.writeHead(200, {
+          "Content-Type": "application/pdf",
+          "Content-Disposition": `inline; filename="CE25S87401406-response.pdf"`,
+          "Content-Length": data.length,
+        });
+        return res.end(data);
+      }
+    }
     const rec = user.uploadedFiles[type] || (safeCode ? user.uploadedFiles[`${safeType}_${safeCode}`] : null);
     if (rec && fs.existsSync(path.join(UPLOAD_DIR, rec.relPath))) {
       const data = fs.readFileSync(path.join(UPLOAD_DIR, rec.relPath));
@@ -1303,12 +1430,22 @@ async function handleAPI(req, res, pathname, query) {
             });
     res.writeHead(200, {
       "Content-Type": "application/pdf",
-      "Content-Disposition": `attachment; filename="${downloadName}"`,
+      "Content-Disposition": `${disposition}; filename="${downloadName}"`,
     });
     return res.end(pdf);
   }
 
   if (apiPath === "/api/auth/file/dlApplicationForm" && method === "GET") {
+    const bundled = path.join(ROOT_DIR, "data", "docs", "MANOJ_KUMAR_AGURU_GATE2025_Application.pdf");
+    if (user.applicationId === "R154E46" && fs.existsSync(bundled)) {
+      const data = fs.readFileSync(bundled);
+      res.writeHead(200, {
+        "Content-Type": "application/pdf",
+        "Content-Disposition": `attachment; filename="MANOJ_KUMAR_AGURU_GATE2025_Application.pdf"`,
+        "Content-Length": data.length,
+      });
+      return res.end(data);
+    }
     const pdf = buildApplicationPDF(user);
     res.writeHead(200, {
       "Content-Type": "application/pdf",
@@ -1318,6 +1455,17 @@ async function handleAPI(req, res, pathname, query) {
   }
 
   if (apiPath === "/api/auth/file/dlAdmitCard" && method === "GET") {
+    const regId = String(query.regId || "CE25S87401406").replace(/[^A-Za-z0-9_-]/g, "") || "CE25S87401406";
+    const bundled = path.join(ROOT_DIR, "data", "docs", "CE25S87401406_AdmitCard_1.pdf");
+    if (user.applicationId === "R154E46" && fs.existsSync(bundled)) {
+      const data = fs.readFileSync(bundled);
+      res.writeHead(200, {
+        "Content-Type": "application/pdf",
+        "Content-Disposition": `attachment; filename="${regId}_AdmitCard_1.pdf"`,
+        "Content-Length": data.length,
+      });
+      return res.end(data);
+    }
     const pdf = buildAdmitCardPDF(user, query.regId);
     res.writeHead(200, {
       "Content-Type": "application/pdf",
@@ -1784,7 +1932,7 @@ async function handleAPI(req, res, pathname, query) {
 }
 
 // ─── HTTP Server ─────────────────────────────────────────────────────────────
-const server = http.createServer(async (req, res) => {
+async function handleIncoming(req, res) {
   try {
     const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     const pathname = decodeURIComponent(parsedUrl.pathname);
@@ -1862,9 +2010,15 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ status: 500, error: { errAlert: err.message } }));
     }
   }
-});
+}
 
-const PORT = Number(process.env.PORT || 3000);
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`GOAPS 2025 Clone running on http://localhost:${PORT}`);
-});
+const server = http.createServer(handleIncoming);
+
+if (require.main === module) {
+  const PORT = Number(process.env.PORT || 3000);
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`GOAPS 2025 Clone running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports.handleIncoming = handleIncoming;
