@@ -27,3 +27,4 @@ All pre-seeded accounts use password: **`Gate@2025`** (universal demo OTP **`123
 | `G25EDIT0003` | Stage `11`, Status `30` | PwD Candidate: Edit Data, Add Paper II, Scribe Form, Appendix-I |
 | `G25CHG0004` | Stage `11`, Status `30` | Two-Paper Candidate: Change Paper II (Free window) & Edit Data |
 | `G25RES0005` | Stage `32`, Status `50` | Admit Card PDF, Responses Modal, Contest Key, Results & Scorecard |
+| `R268K80` | Stage `32`, Status `50` | Screenshot-matched `CE` Result View (`manojaguru68@gmail.com` / `Manoj@123`) |
